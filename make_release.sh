@@ -25,4 +25,11 @@ git tag "${TAG}"
 git push origin master "${TAG}"
 rm -rf ./build ./dist
 python -m build --sdist --wheel .
-twine upload ./dist/*.whl dist/*.tar.gz
+# Store the token with: keyring set https://upload.pypi.org/legacy/ __token__
+# Let Twine query the keyring directly instead of using a password from shell configuration.
+env -u TWINE_PASSWORD twine upload \
+    --config-file /dev/null \
+    --repository-url https://upload.pypi.org/legacy/ \
+    --username __token__ \
+    --non-interactive \
+    ./dist/*.whl dist/*.tar.gz
