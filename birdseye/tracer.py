@@ -483,6 +483,8 @@ class _NodeVisitor(ast.NodeTransformer):
 
     def generic_visit(self, node):
         # type: (ast.AST) -> ast.AST
+        if isinstance(node, getattr(ast, 'pattern', ())):
+            return node
         if not getattr(node, '_visit_ignore', False):
             if (isinstance(node, ast.expr) and
                     not (hasattr(node, "ctx") and not isinstance(node.ctx, ast.Load)) and

@@ -8,10 +8,12 @@ from __future__ import division
 
 import ast
 import json
+import linecache
 import os
 import random
 import re
 import sys
+import tempfile
 import unittest
 import weakref
 from collections import namedtuple
@@ -28,7 +30,7 @@ from littleutils import file_to_json, only
 from birdseye import eye
 from birdseye.bird import NodeValue, is_interesting_expression, is_obvious_builtin
 from birdseye.utils import PYPY
-from tests.utils import SharedCounter
+from tests.utils import SharedCounter, requires_python_version
 from collections.abc import Set, Mapping
 
 Session = eye.db.Session
@@ -648,6 +650,164 @@ class TestBirdsEye(unittest.TestCase):
         iteration_list = only(iteration_list[3]['loops'].values())
         indexes = [i['index'] for i in iteration_list]
         self.assertEqual(indexes, [0, 1, 2, 12, 13, 17, 18, 19])
+
+    @requires_python_version('3.10')
+    def test_match_case(self):
+        source = """
+from enum import Enum
+from birdseye import eye
+
+class Color(Enum):
+    RED = 1
+    BLUE = 2
+
+class Point:
+    __match_args__ = ('x', 'y')
+    def __init__(self, x, y):
+        self.x = x
+        self.y = y
+
+@eye
+def evaluate(val, limit):
+    match val:
+        case True | False | None:
+            out = ('singleton', val)
+        case 1:
+            out = 'one'
+        case 'BANANA':
+            out = val.lower()
+        case Color.RED as c:
+            out = c.name
+        case [head, *tail, Color.BLUE]:
+            out = (head, tail)
+        case {'k': v, Color.RED: r, **rest}:
+            out = (v, r, rest)
+        case Point(x, y=y) if x + y > limit:
+            match y:
+                case 10:
+                    out = x + y
+                case _:
+                    out = x * y
+        case int():
+            out = val + 1
+        case str():
+            out = len(val)
+        case _:
+            out = 'other'
+    return out
+
+@eye
+def match_in_loop(items):
+    totals = []
+    for item in items:
+        match item:
+            case Point(x, y) if x > 0:
+                totals.append(x + y)
+            case _:
+                totals.append(0)
+    return totals
+"""
+        with tempfile.NamedTemporaryFile(
+            mode='w', suffix='.py', encoding='utf-8', delete=False
+        ) as tmp:
+            tmp.write(source)
+            tmp_path = tmp.name
+
+        def cleanup():
+            linecache.cache.pop(tmp_path, None)
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+
+        self.addCleanup(cleanup)
+
+        namespace = {}
+        exec(compile(source, tmp_path, 'exec'), namespace)
+        evaluate = namespace['evaluate']
+        match_in_loop = namespace['match_in_loop']
+        Color = namespace['Color']
+        Point = namespace['Point']
+
+        # Guard True -> nested match hits case 10
+        call_ids = get_call_ids(lambda: self.assertEqual(evaluate(Point(5, 10), 10), 15))
+        stuff = get_call_stuff(call_ids[0])
+        node_values = stuff.call_data['node_values']
+        traced_exprs = {
+            span.text.strip(): node_values[span['data-index']]
+            for span in stuff.soup('span')
+            if span['data-index'] in node_values and 'stmt' not in span['class']
+        }
+        self.assertIn('val', traced_exprs)
+        self.assertEqual(traced_exprs['x + y > limit'], ['True', 'bool', {}])
+        self.assertEqual(traced_exprs['y'], ['10', 'int', {}])
+        self.assertEqual(traced_exprs['x + y'], ['15', 'int', {}])
+        self.assertEqual(traced_exprs['out'], ['15', 'int', {}])
+
+        # Guard False -> falls through to wildcard
+        call_ids = get_call_ids(lambda: self.assertEqual(evaluate(Point(1, 2), 10), 'other'))
+        stuff = get_call_stuff(call_ids[0])
+        node_values = stuff.call_data['node_values']
+        traced_exprs = {
+            span.text.strip(): node_values[span['data-index']]
+            for span in stuff.soup('span')
+            if span['data-index'] in node_values and 'stmt' not in span['class']
+        }
+        self.assertEqual(traced_exprs['x + y > limit'], ['False', 'bool', {}])
+        self.assertEqual(traced_exprs['out'], ["'other'", 'str', {'len': 5}])
+
+        # Exercise remaining pattern branches
+        self.assertEqual(evaluate(1, 0), 'one')
+        self.assertEqual(evaluate('BANANA', 0), 'banana')
+        self.assertEqual(evaluate(None, 0), ('singleton', None))
+        self.assertEqual(evaluate(Color.RED, 0), 'RED')
+        self.assertEqual(evaluate([1, 2, 3, Color.BLUE], 0), (1, [2, 3]))
+        self.assertEqual(evaluate({'k': 'a', Color.RED: 2, 'z': 9}, 0), ('a', 2, {'z': 9}))
+        self.assertEqual(evaluate(Point(5, 8), 10), 40)
+        self.assertEqual(evaluate(42, 0), 43)
+        self.assertEqual(evaluate('abc', 0), 3)
+
+        # Match inside a loop tracks per-iteration expression values
+        call_ids = get_call_ids(
+            lambda: self.assertEqual(match_in_loop([Point(2, 3), Point(-1, 4)]), [5, 0])
+        )
+        stuff = get_call_stuff(call_ids[0])
+        node_values = stuff.call_data['node_values']
+        loop_exprs = {
+            span.text.strip(): node_values[span['data-index']]
+            for span in stuff.soup('span')
+            if span['data-index'] in node_values and 'stmt' not in span['class']
+        }
+        self.assertEqual(
+            loop_exprs['x > 0'],
+            {'0': ['True', 'bool', {}], '1': ['False', 'bool', {}]},
+        )
+        self.assertEqual(loop_exprs['x + y'], {'0': ['5', 'int', {}]})
+
+    @requires_python_version('3.10')
+    def test_match_case_exec_string_deep(self):
+        source = """
+def value_match(banana):
+    match banana:
+        case 1:
+            return 'one'
+        case 'BANANA':
+            return 'YAY'
+        case _:
+            return 'OOPS'
+
+def type_match(banana):
+    match banana:
+        case int():
+            return 'int'
+        case str():
+            return 'str'
+        case _:
+            return 'other'
+
+out = (value_match('BANANA'), type_match('BANANA'))
+"""
+        globs = {'__name__': '__test__'}
+        eye.exec_string(source, '<test_match_case_deep>', globs, globs, deep=True)
+        self.assertEqual(globs['out'], ('YAY', 'str'))
 
     @classmethod
     def tearDownClass(cls):
